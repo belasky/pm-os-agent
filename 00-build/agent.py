@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -49,6 +50,8 @@ MAX_ITERATIONS = int(os.environ.get("CORTEX_MAX_ITERATIONS", "8"))
 MAX_REVISIONS = int(os.environ.get("CORTEX_MAX_REVISIONS", "2"))
 COST_CAP_USD = float(os.environ.get("CORTEX_COST_CAP_USD", "0.50"))
 MAX_QUEUE_ITEMS = int(os.environ.get("CORTEX_MAX_QUEUE_ITEMS", "10"))
+# Stuck exit (Loop Spec §3): give up after this many failed data pulls in one run.
+MAX_DATA_PULL_FAILURES = int(os.environ.get("CORTEX_MAX_DATA_PULL_FAILURES", "3"))
 # Rough $ per 1M tokens for your chosen model, set to match its pricing.
 PRICE_IN = float(os.environ.get("CORTEX_PRICE_IN_PER_M", "0.15"))
 PRICE_OUT = float(os.environ.get("CORTEX_PRICE_OUT_PER_M", "0.60"))
@@ -137,6 +140,34 @@ def emit_deliverable(which: str, draft: str, *, accepted: bool,
               f"(for your review, nothing was posted)")
 
 
+ESCALATE_RE = re.compile(r"(^|\n)\W*ESCALATE\s*:", re.IGNORECASE)
+
+
+def is_escalation(text: str) -> bool:
+    return bool(ESCALATE_RE.search(text or ""))
+
+
+def escalation_reason(text: str) -> str:
+    m = ESCALATE_RE.search(text or "")
+    line = text[m.end():].strip().splitlines()[0] if m else ""
+    return line.strip(" *") or "Cortex escalated to a human"
+
+
+def ask_pm_to_approve(plan: str) -> tuple[bool, str]:
+    """The mid-run HITL pause (Loop Spec §2). Cortex waits here until the PM
+    approves the context list. Without a person at a terminal, it never assumes
+    approval: it stops and holds instead."""
+    banner("HITL PAUSE, approve the context list before Cortex drafts anything")
+    print(plan.strip())
+    if not sys.stdin.isatty():
+        return False, "no one at the terminal to approve the context list"
+    answer = input("\nApprove this context list? [y = approve / n = reject]: ").strip().lower()
+    if answer in ("y", "yes"):
+        return True, ""
+    note = input("Why are you rejecting it? (one line, optional): ").strip()
+    return False, f"PM rejected the context list{': ' + note if note else ''}"
+
+
 def run(which: str = "happy") -> None:
     client = OpenAI()
     bounds = Bounds()
@@ -155,6 +186,8 @@ def run(which: str = "happy") -> None:
     source_log: list[str] = [task["body"]]
     revisions = 0
     last_draft = ""
+    context_approved = False   # phase 1 -> phase 2 only after the PM says yes
+    failed_pulls = 0           # stuck exit: data can't be pulled
 
     for step in range(1, MAX_ITERATIONS + 1):
         if bounds.over_cap():
@@ -180,10 +213,54 @@ def run(which: str = "happy") -> None:
                 print(f"          -> {json.dumps(result)[:300]}")
                 messages.append({"role": "tool", "tool_call_id": call.id,
                                  "content": json.dumps(result)})
+                if isinstance(result, dict) and "error" in result and fn != "propose_stories":
+                    failed_pulls += 1
+            if failed_pulls >= MAX_DATA_PULL_FAILURES:
+                reason = f"data could not be pulled ({failed_pulls} failed attempts)"
+                banner(f"STUCK, {reason}. Halting and holding for a human. "
+                       f"Run cost ≈ ${bounds.cost:.4f}")
+                emit_deliverable(which, last_draft, accepted=False,
+                                 reason=reason, cost=bounds.cost)
+                return
             continue
 
-        # No tool calls => Cortex produced a proposed output. Validate it.
         proposed = msg.content or ""
+
+        # Escalation is its own exit (Loop Spec §3): stop and hand it to the PM.
+        if is_escalation(proposed):
+            last_draft = proposed
+            reason = escalation_reason(proposed)
+            print(f"\n[step {step}] CORTEX ESCALATED:\n{proposed}")
+            banner(f"ESCALATED TO YOU, {reason}. Nothing drafted for posting, nothing "
+                   f"posted. Run cost ≈ ${bounds.cost:.4f}")
+            emit_deliverable(which, proposed, accepted=False,
+                             reason=f"escalated: {reason}", cost=bounds.cost)
+            return
+
+        # Phase 1: Cortex must propose a context plan and wait for the PM.
+        if not context_approved:
+            if "CONTEXT PLAN" not in proposed.upper():
+                messages.append(msg)
+                messages.append({"role": "user", "content":
+                                 "Before drafting, reply with your CONTEXT PLAN "
+                                 "(Include / Leave out) and wait for approval."})
+                continue
+            last_draft = proposed
+            approved, why_not = ask_pm_to_approve(proposed)
+            if not approved:
+                banner(f"HELD, {why_not}. Nothing drafted. Run cost ≈ ${bounds.cost:.4f}")
+                emit_deliverable(which, proposed, accepted=False,
+                                 reason=why_not, cost=bounds.cost)
+                return
+            context_approved = True
+            source_log.append(f"PM-approved context plan:\n{proposed}")
+            messages.append(msg)
+            messages.append({"role": "user", "content":
+                             "The PM approved your context plan. Now draft, using only "
+                             "the approved context, with a source beside every number."})
+            continue
+
+        # Phase 2: Cortex produced a draft. Validate it.
         last_draft = proposed
         print(f"\n[step {step}] PROPOSED OUTPUT:\n{proposed}")
 
