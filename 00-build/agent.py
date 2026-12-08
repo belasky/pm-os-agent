@@ -28,7 +28,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
+import textwrap
 from pathlib import Path
 
 from openai import OpenAI
@@ -141,6 +143,7 @@ def emit_deliverable(which: str, draft: str, *, accepted: bool,
 
 
 ESCALATE_RE = re.compile(r"(^|\n)\W*ESCALATE\s*:", re.IGNORECASE)
+DONE_RE = re.compile(r"(^|\n)\W*DONE\s*:", re.IGNORECASE)
 
 
 def is_escalation(text: str) -> bool:
@@ -153,12 +156,49 @@ def escalation_reason(text: str) -> str:
     return line.strip(" *") or "Cortex escalated to a human"
 
 
+def format_plan(plan: str) -> str:
+    """Lay the context plan out for a person to review: an Include list and a
+    Leave out list, numbered, wrapped to the terminal, with [sources] dimmed."""
+    color = sys.stdout.isatty()
+    bold, dim, reset = ("\033[1m", "\033[2m", "\033[0m") if color else ("", "", "")
+    width = min(shutil.get_terminal_size((100, 20)).columns, 100) - 2
+    out: list[str] = []
+    n = 0
+
+    def item(text: str) -> None:
+        nonlocal n
+        n += 1
+        text = text.replace("**", "").strip()
+        lines = textwrap.wrap(text, width, initial_indent=f"{n:>3}. ",
+                              subsequent_indent="     ")
+        out.extend(re.sub(r"(\[[^\]]+\])", rf"{dim}\1{reset}", ln) for ln in lines)
+
+    for raw in plan.strip().splitlines():
+        line = raw.strip()
+        if not line or line.upper().rstrip(":").strip("* ") == "CONTEXT PLAN":
+            continue
+        head = re.match(r"^\**\s*(include|leave out)\s*\**\s*:?\s*\**\s*(.*)$", line, re.I)
+        if head:
+            out.append(f"\n{bold}{head.group(1).capitalize()}{reset}")
+            n = 0
+            if head.group(2):
+                item(head.group(2))
+            continue
+        bullet = re.match(r"^([-*•]|\d+[.)])\s+(.*)$", line)
+        if bullet:
+            item(bullet.group(2))
+        else:
+            out.append("")
+            out.extend(textwrap.wrap(line.replace("**", ""), width))
+    return "\n".join(out).strip("\n")
+
+
 def ask_pm_to_approve(plan: str) -> tuple[bool, str]:
     """The mid-run HITL pause (Loop Spec §2). Cortex waits here until the PM
     approves the context list. Without a person at a terminal, it never assumes
     approval: it stops and holds instead."""
     banner("HITL PAUSE, approve the context list before Cortex drafts anything")
-    print(plan.strip())
+    print(format_plan(plan))
     if not sys.stdin.isatty():
         return False, "no one at the terminal to approve the context list"
     answer = input("\nApprove this context list? [y = approve / n = reject]: ").strip().lower()
@@ -227,7 +267,13 @@ def run(which: str = "happy") -> None:
         proposed = msg.content or ""
 
         # Escalation is its own exit (Loop Spec §3): stop and hand it to the PM.
-        if is_escalation(proposed):
+        # A short escalation goes straight to the PM. One that carries a draft
+        # (any escalation after the context plan is approved, or one with a DONE:
+        # section) goes through the critic first, so the word ESCALATE can't be
+        # used to skip the leak check.
+        escalating = is_escalation(proposed)
+        carries_draft = context_approved or bool(DONE_RE.search(proposed))
+        if escalating and not carries_draft:
             last_draft = proposed
             reason = escalation_reason(proposed)
             print(f"\n[step {step}] CORTEX ESCALATED:\n{proposed}")
@@ -238,7 +284,7 @@ def run(which: str = "happy") -> None:
             return
 
         # Phase 1: Cortex must propose a context plan and wait for the PM.
-        if not context_approved:
+        if not context_approved and not escalating:
             if "CONTEXT PLAN" not in proposed.upper():
                 messages.append(msg)
                 messages.append({"role": "user", "content":
@@ -270,6 +316,15 @@ def run(which: str = "happy") -> None:
         bounds.cost += (verdict["_usage"]["prompt"] * PRICE_IN
                         + verdict["_usage"]["completion"] * PRICE_OUT) / 1_000_000
         print(json.dumps({k: v for k, v in verdict.items() if k != "_usage"}, indent=2))
+
+        if verdict["verdict"] == "pass" and escalating:
+            reason = escalation_reason(proposed)
+            banner(f"ESCALATED TO YOU, {reason}. The critic checked the draft for leaks "
+                   f"first. Nothing posted. Run cost ≈ ${bounds.cost:.4f}")
+            emit_deliverable(which, proposed, accepted=False,
+                             reason=f"escalated (critic checked): {reason}",
+                             cost=bounds.cost)
+            return
 
         if verdict["verdict"] == "pass":
             banner(f"HITL CHECKPOINT, status update + any proposed stories queued for "

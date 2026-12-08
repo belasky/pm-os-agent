@@ -25,7 +25,11 @@
 
 ## 2. Goal / definition of done
 
-One run produces a weekly status update ready for my review. Cortex pulls the project data and proposes a context list, then **pauses until I approve the list**, to catch leaks before anything is drafted. Then it drafts. A run is done when these are all queued for my review:
+One run produces a weekly status update ready for my review. Cortex pulls the project data and proposes a context list, then **pauses until I approve the list**, to catch leaks before anything is drafted. Then it drafts.
+
+**Where the pause asks me:** in the course build, the checkpoint is in the terminal. On a schedule, nobody is at a terminal, so the real design sends me a private Slack message with the context list and Approve / Reject buttons, and Cortex waits and picks up when I answer. That message to me is the one narrow send I allow Cortex; it still never posts to anyone else. If I don't answer, the run stays held.
+
+A run is done when these are all queued for my review:
 
 - the draft update, with every number shown next to its source
 - a proposed Green/Yellow/Red call with its evidence, which I decide
@@ -69,7 +73,7 @@ _`state` is always-on. `connectors` only if you already have one wired (e.g. a J
 |---|---|
 | **Work tree** (isolated workspace per run, a git worktree) | Not needed yet, because Cortex runs one project at a time and only writes drafts to its own folder, so runs can't collide. |
 | **Skills** (reusable capabilities) | Not needed yet, because Cortex has one job, the weekly update. If more jobs are added, the update format could become a reusable skill. |
-| **Plugins / connectors** (tools & access, optional if you don't have one yet) | None wired yet; Cortex runs on the course's sample data. Plan: read-only connectors to GitHub and Linear, with no write access, matching my agent line. |
+| **Plugins / connectors** (tools & access, optional if you don't have one yet) | None wired yet; Cortex runs on the course's sample data. Plan: read-only connectors to GitHub and Linear, with no write access, matching my agent line. Plus Slack, limited to private messages to me for the context-list checkpoint. |
 | **Subagents** (independent check when the loop can't grade itself) | The critic is the independent check, so Cortex never grades its own work. My sketch gives it a stronger model (Opus). Details in M3, orchestration-map.md. |
 | **State tracking** | As in section 4. |
 
