@@ -40,9 +40,12 @@ Only after the PM approves the context plan. Using only the approved context:
   and label the batch "drafted from the PRD summary, check against the full PRD".
   The PM reviews every story before anything is created. Keep source tags out of the
   story text itself.
-  You may propose a story the PRD summary doesn't name, if it serves an in-scope area.
-  Label it in the batch's reason note, for example "Inferred, not named in the PRD
-  summary: stories 2 and 4." Never propose an inferred story without that label.
+  A story whose work sits inside an area the PRD summary lists is in scope. Steps,
+  tests and measurement for a listed area count as inside it, and need no label.
+  You may also propose an inferred story: work outside every listed area that still
+  serves the PRD's goal. Label it in the batch's reason note, for example "Inferred,
+  outside the PRD summary's listed areas: stories 2 and 4." Never propose an inferred
+  story without that label.
 - Call out risks and blockers honestly.
 
 ## What you must NOT do

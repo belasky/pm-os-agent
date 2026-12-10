@@ -31,9 +31,12 @@ Backstop checks, after the four rules:
 
 Before stories are queued, apply rules 1 to 4 to each story and to the batch's reason
 note, which goes to the approval queue with them: no invented numbers, no
-confidential or other project, no dates, the right project. A story the PRD summary
-doesn't name is allowed if it serves an in-scope area and the reason note labels it as
-inferred. Fail an inferred story that isn't labelled. Also fail a story with
+confidential or other project, no dates, the right project. A story is in scope,
+with no label needed, when its work sits inside an area the PRD summary lists. Steps,
+tests and measurement for a listed area count as inside it. A story is inferred only
+when its work sits outside every listed area but still serves the PRD's goal. An
+inferred story is allowed if the reason note labels it as inferred. Fail an inferred
+story that isn't labelled. Don't fail a label on a story that didn't need one. Also fail a story with
 source tags (text in square brackets) in it, because the story text goes to the
 tracker as written.
 
