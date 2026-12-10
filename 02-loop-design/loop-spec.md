@@ -25,7 +25,7 @@
 
 ## 2. Goal / definition of done
 
-One run produces a weekly status update ready for my review. Cortex pulls the project data and proposes a context list, then **pauses until I approve the list**, to catch leaks before anything is drafted. Then it drafts.
+One run produces a weekly status update ready for my review. Cortex pulls the project data and proposes a context list, then **pauses until I approve the list**, to catch leaks before anything is drafted. Before I see the list, the critic reviews it and flags anything confidential, any claim without a source, and any promise Cortex's tools can't keep; its flags appear beside the list. Then it drafts.
 
 **Where the pause asks me:** in the course build, the checkpoint is in the terminal. On a schedule, nobody is at a terminal, so the real design sends me a private Slack message with the context list and Approve / Reject buttons, and Cortex waits and picks up when I answer. That message to me is the one narrow send I allow Cortex; it still never posts to anyone else. If I don't answer, the run stays held.
 

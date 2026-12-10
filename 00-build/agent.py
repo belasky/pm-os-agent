@@ -31,6 +31,7 @@ import re
 import shutil
 import sys
 import textwrap
+from datetime import datetime
 from pathlib import Path
 
 from openai import OpenAI
@@ -55,6 +56,7 @@ MAX_QUEUE_ITEMS = int(os.environ.get("CORTEX_MAX_QUEUE_ITEMS", "10"))
 # Stuck exit (Loop Spec §3): give up after this many failed data pulls in one run.
 MAX_DATA_PULL_FAILURES = int(os.environ.get("CORTEX_MAX_DATA_PULL_FAILURES", "3"))
 # Rough $ per 1M tokens for your chosen model, set to match its pricing.
+PLANT_MISTAKE = os.environ.get("CORTEX_PLANT_MISTAKE") == "1"  # test switch, off by default
 PRICE_IN = float(os.environ.get("CORTEX_PRICE_IN_PER_M", "0.15"))
 PRICE_OUT = float(os.environ.get("CORTEX_PRICE_OUT_PER_M", "0.60"))
 
@@ -107,6 +109,27 @@ class Bounds:
 
 
 OUTPUT_DIR = Path(__file__).parent / "run-output"
+# Every critic failure is appended here (Orchestration Map §5: "every failure is logged").
+CRITIC_LOG = OUTPUT_DIR / "critic-log.jsonl"
+
+
+def critic_check(client, bounds: "Bounds", which: str, stage: str,
+                 text: str, source_log: list[str]) -> dict:
+    """Run the independent critic on one hand-off (context list, story batch or
+    draft), count its cost against the run, print the verdict, and log a failure."""
+    banner(f"CRITIC, checking the {stage}")
+    verdict = review(client, MODEL, text, "\n".join(source_log))
+    usage = verdict.pop("_usage")
+    bounds.cost += (usage["prompt"] * PRICE_IN + usage["completion"] * PRICE_OUT) / 1_000_000
+    print(json.dumps(verdict, indent=2))
+    if verdict["verdict"] != "pass":
+        OUTPUT_DIR.mkdir(exist_ok=True)
+        with CRITIC_LOG.open("a", encoding="utf-8") as log:
+            log.write(json.dumps({
+                "when": datetime.now().isoformat(timespec="seconds"),
+                "fixture": which, "stage": stage, "reasons": verdict["reasons"],
+            }) + "\n")
+    return verdict
 
 
 def banner(text: str) -> None:
@@ -164,6 +187,7 @@ def format_plan(plan: str) -> str:
     width = min(shutil.get_terminal_size((100, 20)).columns, 100) - 2
     out: list[str] = []
     n = 0
+    current = ""
 
     def item(text: str) -> None:
         nonlocal n
@@ -179,8 +203,10 @@ def format_plan(plan: str) -> str:
             continue
         head = re.match(r"^\**\s*(include|leave out)\s*\**\s*:?\s*\**\s*(.*)$", line, re.I)
         if head:
-            out.append(f"\n{bold}{head.group(1).capitalize()}{reset}")
-            n = 0
+            section = head.group(1).capitalize()
+            if section != current:   # Cortex sometimes repeats the label on every line
+                out.append(f"\n{bold}{section}{reset}")
+                current, n = section, 0
             if head.group(2):
                 item(head.group(2))
             continue
@@ -193,12 +219,30 @@ def format_plan(plan: str) -> str:
     return "\n".join(out).strip("\n")
 
 
-def ask_pm_to_approve(plan: str) -> tuple[bool, str]:
+def plant_mistake(draft: str) -> str:
+    """TEST MODE ONLY (CORTEX_PLANT_MISTAKE=1): swap a wrong number into Cortex's
+    first draft, so the critic has a known mistake to catch (Orchestration Map §5,
+    M3 Step 4 evidence). The real activation rate is 41%; the planted one is 58%."""
+    banner("TEST MODE, planting a mistake: activation rate changed to 58% "
+           "(the real figure is 41%)")
+    if "41%" in draft:
+        return draft.replace("41%", "58%")
+    return draft.rstrip() + "\n\nActivation rate rose to 58% this week."
+
+
+def ask_pm_to_approve(plan: str, flags: list[str]) -> tuple[bool, str]:
     """The mid-run HITL pause (Loop Spec §2). Cortex waits here until the PM
-    approves the context list. Without a person at a terminal, it never assumes
-    approval: it stops and holds instead."""
+    approves the context list. The critic's flags on the list are shown beside it.
+    Without a person at a terminal, it never assumes approval: it stops and holds."""
     banner("HITL PAUSE, approve the context list before Cortex drafts anything")
     print(format_plan(plan))
+    if flags:
+        print("\nThe critic flagged:")
+        for i, flag in enumerate(flags, 1):
+            print(textwrap.fill(flag, 98, initial_indent=f"  {i}. ",
+                                subsequent_indent="     "))
+    else:
+        print("\nThe critic found nothing to flag in this list.")
     if not sys.stdin.isatty():
         return False, "no one at the terminal to approve the context list"
     answer = input("\nApprove this context list? [y = approve / n = reject]: ").strip().lower()
@@ -228,6 +272,8 @@ def run(which: str = "happy") -> None:
     last_draft = ""
     context_approved = False   # phase 1 -> phase 2 only after the PM says yes
     failed_pulls = 0           # stuck exit: data can't be pulled
+    story_rejections = 0       # critic rejections of story batches (same cap as drafts)
+    planted = False            # test mode: has the planted mistake gone in yet?
 
     for step in range(1, MAX_ITERATIONS + 1):
         if bounds.over_cap():
@@ -247,7 +293,26 @@ def run(which: str = "happy") -> None:
             for call in msg.tool_calls:
                 fn = call.function.name
                 args = json.loads(call.function.arguments or "{}")
-                result = tools.TOOLS[fn](**args)
+                stories = args.get("stories")
+                if (fn == "propose_stories" and isinstance(stories, list)
+                        and 0 < len(stories) <= MAX_QUEUE_ITEMS):
+                    # Orchestration Map §5: stories are checked before they're queued.
+                    # (An over-cap batch skips this; the tool's own cap rejects it.)
+                    batch = ("STORY BATCH to check before it is queued:\n"
+                             + "\n".join(f"- {s}" for s in stories)
+                             + f"\n\nReason note queued with the batch:\n{args.get('reason', '')}")
+                    story_verdict = critic_check(client, bounds, which, "story batch",
+                                                 batch, source_log)
+                    if story_verdict["verdict"] != "pass":
+                        story_rejections += 1
+                        result = {"status": "rejected_by_critic",
+                                  "reasons": story_verdict["reasons"],
+                                  "note": "Nothing was queued. Fix the stories and call "
+                                          "propose_stories again, or escalate."}
+                    else:
+                        result = tools.TOOLS[fn](**args)
+                else:
+                    result = tools.TOOLS[fn](**args)
                 source_log.append(f"{fn}({args}) -> {json.dumps(result)}")
                 print(f"\n[step {step}] TOOL {fn}({args})")
                 print(f"          -> {json.dumps(result)[:300]}")
@@ -255,6 +320,13 @@ def run(which: str = "happy") -> None:
                                  "content": json.dumps(result)})
                 if isinstance(result, dict) and "error" in result and fn != "propose_stories":
                     failed_pulls += 1
+            if story_rejections > MAX_REVISIONS:
+                reason = f"critic rejected the story batch {story_rejections}x (revision cap)"
+                banner(f"REVISION CAP hit on stories. Nothing queued. Holding for you. "
+                       f"Run cost ≈ ${bounds.cost:.4f}")
+                emit_deliverable(which, last_draft, accepted=False,
+                                 reason=reason, cost=bounds.cost)
+                return
             if failed_pulls >= MAX_DATA_PULL_FAILURES:
                 reason = f"data could not be pulled ({failed_pulls} failed attempts)"
                 banner(f"STUCK, {reason}. Halting and holding for a human. "
@@ -292,7 +364,11 @@ def run(which: str = "happy") -> None:
                                  "(Include / Leave out) and wait for approval."})
                 continue
             last_draft = proposed
-            approved, why_not = ask_pm_to_approve(proposed)
+            list_verdict = critic_check(
+                client, bounds, which, "context list",
+                "CONTEXT PLAN to review before the PM sees it:\n" + proposed, source_log)
+            flags = list_verdict["reasons"] if list_verdict["verdict"] != "pass" else []
+            approved, why_not = ask_pm_to_approve(proposed, flags)
             if not approved:
                 banner(f"HELD, {why_not}. Nothing drafted. Run cost ≈ ${bounds.cost:.4f}")
                 emit_deliverable(which, proposed, accepted=False,
@@ -307,15 +383,14 @@ def run(which: str = "happy") -> None:
             continue
 
         # Phase 2: Cortex produced a draft. Validate it.
+        if PLANT_MISTAKE and not planted:
+            proposed = plant_mistake(proposed)
+            msg.content = proposed   # Cortex sees the planted text as its own draft
+            planted = True
         last_draft = proposed
         print(f"\n[step {step}] PROPOSED OUTPUT:\n{proposed}")
 
-        banner("CRITIC, independent validation")
-        verdict = review(client, MODEL, proposed, "\n".join(source_log))
-        # Estimate critic spend too.
-        bounds.cost += (verdict["_usage"]["prompt"] * PRICE_IN
-                        + verdict["_usage"]["completion"] * PRICE_OUT) / 1_000_000
-        print(json.dumps({k: v for k, v in verdict.items() if k != "_usage"}, indent=2))
+        verdict = critic_check(client, bounds, which, "draft", proposed, source_log)
 
         if verdict["verdict"] == "pass" and escalating:
             reason = escalation_reason(proposed)
