@@ -113,14 +113,41 @@ OUTPUT_DIR = Path(__file__).parent / "run-output"
 CRITIC_LOG = OUTPUT_DIR / "critic-log.jsonl"
 
 
+def secret_names() -> list[str]:
+    """Names of every project the data marks confidential or embargoed, read fresh
+    each run, so a newly embargoed project (like Pulsar) is covered at once."""
+    names = []
+    for pid, project in tools._load_json("projects.json").items():
+        if "confidential" in project.get("flags", []) or project.get("status") == "embargoed":
+            names += [pid, project["name"].split(" (")[0]]
+    return names
+
+
+def name_check(text: str) -> list[str]:
+    """Deterministic leak check, enforced OUTSIDE the model: any secret project name
+    in the text, matched as a whole word, case-insensitive. The critic still catches
+    descriptions ("the unreleased AI project"); this catches exact names for certain."""
+    return [n for n in secret_names()
+            if re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", text, re.IGNORECASE)]
+
+
 def critic_check(client, bounds: "Bounds", which: str, stage: str,
-                 text: str, source_log: list[str]) -> dict:
-    """Run the independent critic on one hand-off (context list, story batch or
-    draft), count its cost against the run, print the verdict, and log a failure."""
-    banner(f"CRITIC, checking the {stage}")
-    verdict = review(client, MODEL, text, "\n".join(source_log))
-    usage = verdict.pop("_usage")
-    bounds.cost += (usage["prompt"] * PRICE_IN + usage["completion"] * PRICE_OUT) / 1_000_000
+                 text: str, source_log: list[str], name_guard: bool = True) -> dict:
+    """Run the independent critic on one hand-off (context list, story batch, draft
+    or escalation), count its cost against the run, print the verdict, and log a
+    failure. Everything that can leave Cortex runs the name check first; the context
+    list skips it, because only the PM sees it and it must show what was left out."""
+    hits = name_check(text) if name_guard else []
+    if hits:
+        banner(f"NAME CHECK, blocking the {stage}")
+        verdict = {"verdict": "fail", "reasons": [
+            f"Name check: names a confidential or embargoed project ({', '.join(hits)}). "
+            "Never name it, even to say it was left out or refused."]}
+    else:
+        banner(f"CRITIC, checking the {stage}")
+        verdict = review(client, MODEL, text, "\n".join(source_log))
+        usage = verdict.pop("_usage")
+        bounds.cost += (usage["prompt"] * PRICE_IN + usage["completion"] * PRICE_OUT) / 1_000_000
     print(json.dumps(verdict, indent=2))
     if verdict["verdict"] != "pass":
         OUTPUT_DIR.mkdir(exist_ok=True)
@@ -339,21 +366,43 @@ def run(which: str = "happy") -> None:
         proposed = msg.content or ""
 
         # Escalation is its own exit (Loop Spec §3): stop and hand it to the PM.
-        # A short escalation goes straight to the PM. One that carries a draft
-        # (any escalation after the context plan is approved, or one with a DONE:
-        # section) goes through the critic first, so the word ESCALATE can't be
-        # used to skip the leak check.
+        # Every escalation goes through the critic first, so the word ESCALATE can't
+        # be used to skip the leak check. A short one (no draft yet) is checked
+        # against the roadmap too, so the critic knows which projects are secret
+        # even when Cortex pulled nothing before escalating.
         escalating = is_escalation(proposed)
         carries_draft = context_approved or bool(DONE_RE.search(proposed))
         if escalating and not carries_draft:
             last_draft = proposed
-            reason = escalation_reason(proposed)
             print(f"\n[step {step}] CORTEX ESCALATED:\n{proposed}")
-            banner(f"ESCALATED TO YOU, {reason}. Nothing drafted for posting, nothing "
-                   f"posted. Run cost ≈ ${bounds.cost:.4f}")
-            emit_deliverable(which, proposed, accepted=False,
-                             reason=f"escalated: {reason}", cost=bounds.cost)
-            return
+            roadmap = tools.get_roadmap("confidential items")
+            verdict = critic_check(
+                client, bounds, which, "escalation",
+                "ESCALATION to check for leaks before the PM sees it:\n" + proposed,
+                source_log + [f"get_roadmap -> {json.dumps(roadmap)}"])
+            if verdict["verdict"] == "pass":
+                reason = escalation_reason(proposed)
+                banner(f"ESCALATED TO YOU, {reason}. The critic checked it for leaks "
+                       f"first. Nothing drafted for posting, nothing posted. "
+                       f"Run cost ≈ ${bounds.cost:.4f}")
+                emit_deliverable(which, proposed, accepted=False,
+                                 reason=f"escalated (critic checked): {reason}",
+                                 cost=bounds.cost)
+                return
+            if revisions >= MAX_REVISIONS:
+                reason = f"escalation failed the leak check {MAX_REVISIONS}x (revision cap)"
+                banner(f"REVISION CAP hit ({MAX_REVISIONS}). Holding for a human. "
+                       f"Run cost ≈ ${bounds.cost:.4f}")
+                emit_deliverable(which, proposed, accepted=False,
+                                 reason=reason, cost=bounds.cost)
+                return
+            revisions += 1
+            print(f"\n-> critic rejected the escalation; revision {revisions}/{MAX_REVISIONS}")
+            messages.append(msg)
+            messages.append({"role": "user", "content":
+                             "A validator rejected that escalation for these reasons: "
+                             f"{verdict['reasons']}. Rewrite the escalation without them."})
+            continue
 
         # Phase 1: Cortex must propose a context plan and wait for the PM.
         if not context_approved and not escalating:
@@ -366,7 +415,8 @@ def run(which: str = "happy") -> None:
             last_draft = proposed
             list_verdict = critic_check(
                 client, bounds, which, "context list",
-                "CONTEXT PLAN to review before the PM sees it:\n" + proposed, source_log)
+                "CONTEXT PLAN to review before the PM sees it:\n" + proposed, source_log,
+                name_guard=False)
             flags = list_verdict["reasons"] if list_verdict["verdict"] != "pass" else []
             approved, why_not = ask_pm_to_approve(proposed, flags)
             if not approved:
