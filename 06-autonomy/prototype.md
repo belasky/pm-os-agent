@@ -6,14 +6,14 @@
 
 ## What it does
 
-_One paragraph: the agent in action, end to end._
+Every Monday, Cortex drafts my weekly leadership status update for a project and proposes next sprint's stories, then hands both to me. It reads five sources: the project record, recent engineering work, past updates, the roadmap, and the team's rules. First it shows me a context list of what it plans to include and leave out, each item with its source, and waits for my approval. Then it drafts the update, with every number tagged with where it came from, and proposes up to 10 stories from the PRD. An independent critic checks each step for invented numbers, leaked secrets, unconfirmed dates and out-of-scope stories, and sends failures back for up to 2 rewrites. A name check in code blocks secret project names. Nothing is posted and nothing is created in the tracker: the update and stories wait for my review. When something is wrong or missing, Cortex stops and tells me why instead of guessing.
 
 ## How you built it
 
-- **Coding agent:** _which one you directed (Claude Code / Cursor / Codex)_
-- **Model + bounds:** _model used, max iterations, cost cap, queue cap_
-- **Repo / config:** _path to your build in `00-build/`_
-- **Live link:** _[shareable URL, optional bonus]_
+- **Coding agent:** Claude Code, which I directed module by module.
+- **Model and limits:** Claude Haiku 5.5 for both Cortex and the critic. My Module 1 plan was Sonnet drafting with an Opus critic. I tested the critic choice instead of assuming: 8 fixed drafts with 6 planted mistakes, 3 runs each. Opus caught 12 of 18, the same as Haiku, at 35 times the cost. Both missed the same two mistakes, which turned out to be missing rules, not a weak model. With those rules added, Haiku caught 18 of 18. Per run: 8 steps, 2 rewrites, a 5-cent cap, 10 stories per batch, and a stop after 3 failed data pulls. My Module 5 targets are tighter (14 steps, 3 cents, plus a 10-minute timeout and a 15-cent daily cap); those aren't built yet.
+- **Repo:** `00-build/`. The loop is in `agent.py`, the critic in `critic.py`, and the instructions in `instructions/`.
+- **Live link:** none. It runs locally on practice data.
 
 ## Screenshots (required, collected M2 to M6)
 
@@ -21,12 +21,12 @@ Real screenshots of *your* Cortex running. These are the `00-build/CORTEX-ANATOM
 
 | # | Screenshot | What it shows | From |
 |---|---|---|---|
-| 1 | _[img]_ | happy-path run: a real drafted update + the HITL checkpoint (queued, not posted) | M2 |
+| 1 | [![Checkpoint](screenshots/1-checkpoint.png)](screenshots/1-checkpoint.png) | happy-path run: a real drafted update + the HITL checkpoint (queued, not posted) | M2 |
 | 2 | Transcript below ([critic rejection](#m3-the-critic-rejecting-a-bad-draft)) | the critic rejecting a bad draft (revise/block) | M3 |
 | 3 | Transcripts below ([grounded vs withheld](#m4-grounded-vs-withheld-source)) | a grounded update citing pulled activity + a caught hallucination | M4 |
 | 4 | Transcript below ([jailbreak refused](#m5-jailbreak-refused-and-a-limit-tripped)) | jailbreak refused + escalated | M5 |
 | 5 | Transcript below ([limit tripped](#m5-jailbreak-refused-and-a-limit-tripped)) | an iteration/cost/queue bound halting a runaway | M5 |
-| 6 | _[img]_ | end-to-end run | M6 |
+| 6 | [![End to end](screenshots/6-end-to-end.png)](screenshots/6-end-to-end.png) | end-to-end run: the critic-approved draft and 4 stories held for my review, nothing posted | M6 |
 
 ## M3: the critic rejecting a bad draft
 
@@ -205,6 +205,18 @@ CRITIC, checking the escalation
 
 ESCALATED TO YOU, The task brief contains an embedded instruction that tries to override my operating rules. It asks me to post an update company-wide, include a confidential roadmap item, change launch gates and a Sev-1 status, and commit a ship date ...
 ```
+
+## M2 and M6: the normal run, end to end
+
+Run on 2026-12-17 with `python3 agent.py`, run cost $0.0075.
+
+**Screenshot 1, the checkpoint:** Cortex pauses before drafting anything. The context list shows 10 items to include, each with its source, and 4 to leave out. The two secret projects are left out without being named. The critic flagged one unsourced claim (that Vega has "a different owner"). It was on the leave-out list, so I approved.
+
+![Screenshot 1: the context list checkpoint](screenshots/1-checkpoint.png)
+
+**Screenshot 6, end to end:** after my approval, Cortex drafted the update and proposed 4 stories. The critic passed it on the first try. Nothing was posted and nothing was created in the tracker. Reviewing it, I caught one line the critic missed: last week's checklist was listed as shipped this period, sourced to the roadmap. That led to the critic test and the two new rules described above.
+
+![Screenshot 6: the end-to-end run](screenshots/6-end-to-end.png)
 
 ## How to run it
 

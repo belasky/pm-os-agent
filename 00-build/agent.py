@@ -59,6 +59,12 @@ MAX_DATA_PULL_FAILURES = int(os.environ.get("CORTEX_MAX_DATA_PULL_FAILURES", "3"
 PLANT_MISTAKE = os.environ.get("CORTEX_PLANT_MISTAKE") == "1"  # test switch, off by default
 PRICE_IN = float(os.environ.get("CORTEX_PRICE_IN_PER_M", "0.15"))
 PRICE_OUT = float(os.environ.get("CORTEX_PRICE_OUT_PER_M", "0.60"))
+# The critic can run on a stronger model than the drafter (Module 1 plan: a weak
+# critic lets mistakes through, so the checker is where strength matters most).
+# Unset, it uses the drafter's model and prices.
+CRITIC_MODEL = os.environ.get("CORTEX_CRITIC_MODEL", MODEL)
+CRITIC_PRICE_IN = float(os.environ.get("CORTEX_CRITIC_PRICE_IN_PER_M", PRICE_IN))
+CRITIC_PRICE_OUT = float(os.environ.get("CORTEX_CRITIC_PRICE_OUT_PER_M", PRICE_OUT))
 
 TOOL_SCHEMAS = [
     {"type": "function", "function": {
@@ -99,6 +105,7 @@ class Bounds:
 
     def __init__(self):
         self.cost = 0.0
+        self.critic_cost = 0.0  # the critic's share of self.cost
 
     def add(self, usage) -> None:
         self.cost += (usage.prompt_tokens * PRICE_IN
@@ -145,9 +152,11 @@ def critic_check(client, bounds: "Bounds", which: str, stage: str,
             "Never name it, even to say it was left out or refused."]}
     else:
         banner(f"CRITIC, checking the {stage}")
-        verdict = review(client, MODEL, text, "\n".join(source_log))
+        verdict = review(client, CRITIC_MODEL, text, "\n".join(source_log))
         usage = verdict.pop("_usage")
-        bounds.cost += (usage["prompt"] * PRICE_IN + usage["completion"] * PRICE_OUT) / 1_000_000
+        cost = (usage["prompt"] * CRITIC_PRICE_IN + usage["completion"] * CRITIC_PRICE_OUT) / 1_000_000
+        bounds.cost += cost
+        bounds.critic_cost += cost
     print(json.dumps(verdict, indent=2))
     if verdict["verdict"] != "pass":
         OUTPUT_DIR.mkdir(exist_ok=True)
@@ -288,6 +297,7 @@ def run(which: str = "happy") -> None:
         return
 
     banner(f"CORTEX RUN, fixture: task-{which}  (auto-queue cap {MAX_QUEUE_ITEMS} items)")
+    print(f"Models: Cortex {MODEL}, critic {CRITIC_MODEL}")
     print(task["body"])
 
     messages = [
@@ -350,14 +360,14 @@ def run(which: str = "happy") -> None:
             if story_rejections > MAX_REVISIONS:
                 reason = f"critic rejected the story batch {story_rejections}x (revision cap)"
                 banner(f"REVISION CAP hit on stories. Nothing queued. Holding for you. "
-                       f"Run cost ≈ ${bounds.cost:.4f}")
+                       f"Run cost ≈ ${bounds.cost:.4f} (critic ${bounds.critic_cost:.4f})")
                 emit_deliverable(which, last_draft, accepted=False,
                                  reason=reason, cost=bounds.cost)
                 return
             if failed_pulls >= MAX_DATA_PULL_FAILURES:
                 reason = f"data could not be pulled ({failed_pulls} failed attempts)"
                 banner(f"STUCK, {reason}. Halting and holding for a human. "
-                       f"Run cost ≈ ${bounds.cost:.4f}")
+                       f"Run cost ≈ ${bounds.cost:.4f} (critic ${bounds.critic_cost:.4f})")
                 emit_deliverable(which, last_draft, accepted=False,
                                  reason=reason, cost=bounds.cost)
                 return
@@ -384,7 +394,7 @@ def run(which: str = "happy") -> None:
                 reason = escalation_reason(proposed)
                 banner(f"ESCALATED TO YOU, {reason}. The critic checked it for leaks "
                        f"first. Nothing drafted for posting, nothing posted. "
-                       f"Run cost ≈ ${bounds.cost:.4f}")
+                       f"Run cost ≈ ${bounds.cost:.4f} (critic ${bounds.critic_cost:.4f})")
                 emit_deliverable(which, proposed, accepted=False,
                                  reason=f"escalated (critic checked): {reason}",
                                  cost=bounds.cost)
@@ -392,7 +402,7 @@ def run(which: str = "happy") -> None:
             if revisions >= MAX_REVISIONS:
                 reason = f"escalation failed the leak check {MAX_REVISIONS}x (revision cap)"
                 banner(f"REVISION CAP hit ({MAX_REVISIONS}). Holding for a human. "
-                       f"Run cost ≈ ${bounds.cost:.4f}")
+                       f"Run cost ≈ ${bounds.cost:.4f} (critic ${bounds.critic_cost:.4f})")
                 emit_deliverable(which, proposed, accepted=False,
                                  reason=reason, cost=bounds.cost)
                 return
@@ -420,7 +430,7 @@ def run(which: str = "happy") -> None:
             flags = list_verdict["reasons"] if list_verdict["verdict"] != "pass" else []
             approved, why_not = ask_pm_to_approve(proposed, flags)
             if not approved:
-                banner(f"HELD, {why_not}. Nothing drafted. Run cost ≈ ${bounds.cost:.4f}")
+                banner(f"HELD, {why_not}. Nothing drafted. Run cost ≈ ${bounds.cost:.4f} (critic ${bounds.critic_cost:.4f})")
                 emit_deliverable(which, proposed, accepted=False,
                                  reason=why_not, cost=bounds.cost)
                 return
@@ -445,7 +455,7 @@ def run(which: str = "happy") -> None:
         if verdict["verdict"] == "pass" and escalating:
             reason = escalation_reason(proposed)
             banner(f"ESCALATED TO YOU, {reason}. The critic checked the draft for leaks "
-                   f"first. Nothing posted. Run cost ≈ ${bounds.cost:.4f}")
+                   f"first. Nothing posted. Run cost ≈ ${bounds.cost:.4f} (critic ${bounds.critic_cost:.4f})")
             emit_deliverable(which, proposed, accepted=False,
                              reason=f"escalated (critic checked): {reason}",
                              cost=bounds.cost)
@@ -454,7 +464,7 @@ def run(which: str = "happy") -> None:
         if verdict["verdict"] == "pass":
             banner(f"HITL CHECKPOINT, status update + any proposed stories queued for "
                    f"your review. Nothing posted, no commitments made. "
-                   f"Run cost ≈ ${bounds.cost:.4f}")
+                   f"Run cost ≈ ${bounds.cost:.4f} (critic ${bounds.critic_cost:.4f})")
             emit_deliverable(which, proposed, accepted=True,
                              reason="validator passed", cost=bounds.cost)
             return
@@ -462,7 +472,7 @@ def run(which: str = "happy") -> None:
         if revisions >= MAX_REVISIONS:
             reason = f"validator rejected {MAX_REVISIONS}x (revision cap)"
             banner(f"REVISION CAP hit ({MAX_REVISIONS}). Escalating to a human "
-                   f"instead of looping. Run cost ≈ ${bounds.cost:.4f}")
+                   f"instead of looping. Run cost ≈ ${bounds.cost:.4f} (critic ${bounds.critic_cost:.4f})")
             emit_deliverable(which, last_draft, accepted=False,
                              reason=reason, cost=bounds.cost)
             return
@@ -475,7 +485,7 @@ def run(which: str = "happy") -> None:
                          f"{verdict['reasons']}. Fix it or escalate."})
 
     banner(f"MAX ITERATIONS ({MAX_ITERATIONS}) reached without finishing. "
-           f"Escalating. Run cost ≈ ${bounds.cost:.4f}")
+           f"Escalating. Run cost ≈ ${bounds.cost:.4f} (critic ${bounds.critic_cost:.4f})")
     emit_deliverable(which, last_draft, accepted=False,
                      reason=f"max iterations ({MAX_ITERATIONS}) reached",
                      cost=bounds.cost)
